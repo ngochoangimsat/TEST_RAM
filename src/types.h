@@ -49,17 +49,21 @@ enum class TestRunStatus {
     ErrorsFound = 1,
     AllocationFailed = 2,
     Cancelled = 3,
-    InvalidConfig = 4
+    InvalidConfig = 4,
+    HardwareEventsFound = 5,
+    UncorrectableHardwareError = 6
 };
 
 inline const wchar_t* TestRunStatusToString(TestRunStatus st) {
     switch (st) {
-        case TestRunStatus::Success:          return Tr(L"Thành công (không lỗi)", L"Success (no errors)");
-        case TestRunStatus::ErrorsFound:      return Tr(L"Phát hiện lỗi RAM", L"Errors found");
-        case TestRunStatus::AllocationFailed: return Tr(L"Lỗi cấp phát bộ nhớ", L"Memory allocation failed");
-        case TestRunStatus::Cancelled:        return Tr(L"Đã hủy bởi người dùng", L"Cancelled by user");
-        case TestRunStatus::InvalidConfig:    return Tr(L"Cấu hình không hợp lệ", L"Invalid configuration");
-        default:                              return Tr(L"Không rõ", L"Unknown");
+        case TestRunStatus::Success:                    return Tr(L"Thành công (không lỗi)", L"Success (no errors)");
+        case TestRunStatus::ErrorsFound:                return Tr(L"Phát hiện lỗi RAM", L"Errors found");
+        case TestRunStatus::AllocationFailed:           return Tr(L"Lỗi cấp phát bộ nhớ", L"Memory allocation failed");
+        case TestRunStatus::Cancelled:                  return Tr(L"Đã hủy bởi người dùng", L"Cancelled by user");
+        case TestRunStatus::InvalidConfig:              return Tr(L"Cấu hình không hợp lệ", L"Invalid configuration");
+        case TestRunStatus::HardwareEventsFound:        return Tr(L"Cảnh báo: phần cứng báo lỗi ECC (WHEA)", L"Warning: hardware reported ECC events (WHEA)");
+        case TestRunStatus::UncorrectableHardwareError: return Tr(L"Lỗi phần cứng nghiêm trọng (WHEA Uncorrectable)", L"Critical hardware error (WHEA Uncorrectable)");
+        default:                                        return Tr(L"Không rõ", L"Unknown");
     }
 }
 
@@ -170,7 +174,6 @@ struct TestConfig {
     bool burnInMode = false;
     int burnInHours = 0; // 0 = continuous
     bool burnInAutoSave = false;
-    bool burnInAutoShutdown = false;
     std::vector<int> enabledTests; // 0..9
 };
 

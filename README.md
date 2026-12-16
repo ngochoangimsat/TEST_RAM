@@ -44,3 +44,5 @@ dist\Release\RamTestOpen.exe --cli --mb 1024 --passes 1 --turbo
 - `2`: Lỗi cấp phát bộ nhớ (`AllocationFailed`).
 - `3`: Bị hủy bởi người dùng (`Cancelled`).
 - `4`: Cấu hình không hợp lệ (`InvalidConfig`).
+- `5`: Lỗi phần cứng nghiêm trọng từ WHEA (`UncorrectableHardwareError`).
+- `6`: Cảnh báo phần cứng có sự kiện ECC trong WHEA (`HardwareEventsFound`).

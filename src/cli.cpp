@@ -110,12 +110,14 @@ int RunCliMode(int argc, wchar_t** argv) {
         std::wcout << L"Báo cáo HTML: " << htmlPath << L"\n";
     }
     switch (rep.status) {
-        case TestRunStatus::Success:          return 0;
-        case TestRunStatus::ErrorsFound:      return 1;
-        case TestRunStatus::AllocationFailed: return 2;
-        case TestRunStatus::Cancelled:        return 3;
-        case TestRunStatus::InvalidConfig:    return 4;
-        default:                              return 1;
+        case TestRunStatus::Success:                    return 0;
+        case TestRunStatus::ErrorsFound:                return 1;
+        case TestRunStatus::AllocationFailed:           return 2;
+        case TestRunStatus::Cancelled:                  return 3;
+        case TestRunStatus::InvalidConfig:              return 4;
+        case TestRunStatus::UncorrectableHardwareError: return 5;
+        case TestRunStatus::HardwareEventsFound:        return 6;
+        default:                                        return 1;
     }
 }
 

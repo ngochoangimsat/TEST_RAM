@@ -23,6 +23,13 @@ namespace ramtest {
 
 namespace {
 
+template <typename T>
+inline void PostOwnedMsg(HWND hwnd, UINT msg, WPARAM wParam, T* ptr) {
+  if (!hwnd || !PostMessageW(hwnd, msg, wParam, reinterpret_cast<LPARAM>(ptr))) {
+    delete ptr;
+  }
+}
+
 enum ControlIds {
   ID_BTN_GRANT_LOCK = 1001,
   ID_LIST_DIMM = 1002,
@@ -358,23 +365,16 @@ void StartTestWorker(const TestConfig &cfg) {
     TestReport rep = RunMemoryTests(
         g_app.sys, cfg, g_app.stopFlag, g_app.retainedBuf,
         [](const ProgressState &ps) {
-          auto *copy = new ProgressState(ps);
-          PostMessageW(g_app.hMain, WM_APP_PROGRESS, 0,
-                       reinterpret_cast<LPARAM>(copy));
+          PostOwnedMsg(g_app.hMain, WM_APP_PROGRESS, 0, new ProgressState(ps));
         },
         [](const std::wstring &msg) {
-          auto *copy = new std::wstring(msg);
-          PostMessageW(g_app.hMain, WM_APP_LOG, 0,
-                       reinterpret_cast<LPARAM>(copy));
+          PostOwnedMsg(g_app.hMain, WM_APP_LOG, 0, new std::wstring(msg));
         },
         [](const TestError &err) {
-          auto *copy = new TestError(err);
-          PostMessageW(g_app.hMain, WM_APP_ERROR, 0,
-                       reinterpret_cast<LPARAM>(copy));
+          PostOwnedMsg(g_app.hMain, WM_APP_ERROR, 0, new TestError(err));
         });
 
-    auto *repPtr = new TestReport(std::move(rep));
-    PostMessageW(g_app.hMain, WM_APP_DONE, 0, reinterpret_cast<LPARAM>(repPtr));
+    PostOwnedMsg(g_app.hMain, WM_APP_DONE, 0, new TestReport(std::move(rep)));
   });
 }
 
@@ -765,7 +765,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     } else if (id == ID_BTN_START) {
       if (g_app.isRunning) {
         g_app.stopFlag = true;
-        SetWindowTextW(g_app.lblStatus, L"Đang dừng...");
+        SetWindowTextW(g_app.lblStatus, Tr(L"Đang dừng...", L"Stopping..."));
       } else {
         StartTestWorker(ReadConfigFromUi());
       }
@@ -777,21 +777,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         g_app.isRunning = true;
         g_app.stopFlag = false;
         UpdateControlsState(true);
-        AppendLog(L"--- Bắt đầu test lại vùng lỗi ---");
+        AppendLog(Tr(L"--- Bắt đầu test lại vùng lỗi ---", L"--- Retesting error pages ---"));
         g_app.workerThread = std::thread([]() {
           uint64_t errs = RetestErrorPages(
               g_app.retainedBuf, g_app.lastReport.errorPageVA, 10,
               g_app.sys.hasAvx2, g_app.stopFlag, [](const std::wstring &m) {
-                auto *c = new std::wstring(m);
-                PostMessageW(g_app.hMain, WM_APP_LOG, 0,
-                             reinterpret_cast<LPARAM>(c));
+                PostOwnedMsg(g_app.hMain, WM_APP_LOG, 0, new std::wstring(m));
               });
           auto *m = new std::wstring(
-              errs > 0 ? (L"VÙNG LỖI VẪN LỖI: " + std::to_wstring(errs) +
-                          L" lỗi (xác nhận RAM hỏng thật).")
-                       : L"Test lại KHÔNG còn lỗi ở vùng này (lỗi có thể chập "
-                         L"chờn do nhiệt/tiếp xúc).");
-          PostMessageW(g_app.hMain, WM_APP_LOG, 0, reinterpret_cast<LPARAM>(m));
+              errs > 0 ? (Tr(L"VÙNG LỖI VẪN LỖI: ", L"ERROR PAGES STILL FAILING: ") + std::to_wstring(errs) +
+                          Tr(L" lỗi (xác nhận RAM hỏng thật).", L" errors (confirmed hardware fault)."))
+                       : Tr(L"Test lại KHÔNG còn lỗi ở vùng này (lỗi có thể chập chờn do nhiệt/tiếp xúc).",
+                            L"Retest found NO errors on these pages (intermittent thermal/contact issue)."));
+          PostOwnedMsg(g_app.hMain, WM_APP_LOG, 0, m);
           PostMessageW(g_app.hMain, WM_APP_DONE, 1, 0);
         });
       }
@@ -804,20 +802,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         g_app.isProbing = true;
         g_app.stopFlag = false;
         UpdateControlsState(true);
-        AppendLog(L"--- DÒ MẶT LỖI: xịt lạnh hoặc khò nhẹ ~60°C từng chip và "
-                  L"quan sát lỗi/giây ---");
+        AppendLog(Tr(L"--- DÒ MẶT LỖI: xịt lạnh hoặc khò nhẹ ~60°C từng chip và quan sát lỗi/giây ---",
+                     L"--- THERMAL PROBE: apply cold spray or ~60°C heat to each chip and watch errors/sec ---"));
         g_app.workerThread = std::thread([]() {
           RunThermalProbe(g_app.retainedBuf, g_app.lastReport.errorPageVA,
                           g_app.sys.hasAvx2, g_app.stopFlag,
                           [](double eps, uint64_t tot, uint64_t loops) {
                             std::wstringstream ss;
-                            ss << L"ĐANG DÒ: " << std::fixed
+                            ss << Tr(L"ĐANG DÒ: ", L"PROBING: ") << std::fixed
                                << std::setprecision(1) << eps
-                               << L" LỖI/GIÂY  |  Tổng: " << tot << L"  |  "
-                               << loops << L" vòng";
-                            auto *c = new std::wstring(ss.str());
-                            PostMessageW(g_app.hMain, WM_APP_THERMAL, 0,
-                                         reinterpret_cast<LPARAM>(c));
+                               << Tr(L" LỖI/GIÂY  |  Tổng: ", L" ERRORS/SEC  |  Total: ") << tot << L"  |  "
+                               << loops << Tr(L" vòng", L" loops");
+                            PostOwnedMsg(g_app.hMain, WM_APP_THERMAL, 0,
+                                         new std::wstring(ss.str()));
                           });
           PostMessageW(g_app.hMain, WM_APP_DONE, 1, 0);
         });
@@ -828,7 +825,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
       if (g_app.hasReport) {
         std::wstring p = SaveHtmlReport(g_app.lastReport);
         if (!p.empty()) {
-          AppendLog(L"Đã lưu báo cáo HTML: " + p);
+          AppendLog(Tr(L"Đã lưu báo cáo HTML: ", L"Saved HTML report: ") + p);
           ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr,
                         SW_SHOWNORMAL);
         } else {
@@ -892,17 +889,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
       SendMessageW(g_app.progress, PBM_SETPOS, 100, 0);
       SetWindowTextW(g_app.lblStatus, TestRunStatusToString(g_app.lastReport.status));
-      AppendLog(L"=== KẾT LUẬN ===");
+      AppendLog(Tr(L"=== KẾT LUẬN ===", L"=== CONCLUSION ==="));
       AppendLog(g_app.lastReport.conclusionText);
       InvalidateRect(g_app.mapCtrl, nullptr, TRUE);
 
       if (g_app.lastReport.config.burnInAutoSave) {
         std::wstring p = SaveHtmlReport(g_app.lastReport);
         if (!p.empty())
-          AppendLog(L"Đã tự lưu báo cáo: " + p);
+          AppendLog(Tr(L"Đã tự lưu báo cáo: ", L"Auto-saved report: ") + p);
       }
     } else {
-      SetWindowTextW(g_app.lblStatus, L"Sẵn sàng.");
+      SetWindowTextW(g_app.lblStatus, Tr(L"Sẵn sàng.", L"Ready."));
     }
     UpdateControlsState(false);
     return 0;

@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <sstream>
 #include <iomanip>
+#include <limits>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -54,12 +55,13 @@ bool EnablePrivilege(const wchar_t* privName) {
 
 bool GrantLockMemoryPrivilegeToCurrentUser(std::wstring& outMsg) {
     if (!IsRunningAsAdmin()) {
-        outMsg = L"Cần chạy với quyền Administrator để cấp quyền khóa trang.";
+        outMsg = Tr(L"Cần chạy với quyền Administrator để cấp quyền khóa trang.",
+                    L"Administrator privileges are required to grant Lock Pages.");
         return false;
     }
     HANDLE hToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
-        outMsg = L"Không mở được token tiến trình.";
+        outMsg = Tr(L"Không mở được token tiến trình.", L"Failed to open process token.");
         return false;
     }
     DWORD len = 0;
@@ -67,7 +69,7 @@ bool GrantLockMemoryPrivilegeToCurrentUser(std::wstring& outMsg) {
     std::vector<uint8_t> buf(len);
     if (!GetTokenInformation(hToken, TokenUser, buf.data(), len, &len)) {
         CloseHandle(hToken);
-        outMsg = L"Không đọc được SID người dùng.";
+        outMsg = Tr(L"Không đọc được SID người dùng.", L"Failed to read user SID.");
         return false;
     }
     CloseHandle(hToken);
@@ -98,8 +100,11 @@ bool GrantLockMemoryPrivilegeToCurrentUser(std::wstring& outMsg) {
         return false;
     }
 
-    outMsg = L"Đã cấp quyền \"Lock pages in memory\" cho tài khoản này.\n"
-             L"Hãy ĐĂNG XUẤT rồi đăng nhập lại Windows (hoặc khởi động lại), sau đó mở lại phần mềm bằng quyền Administrator.";
+    outMsg = Tr(
+        L"Đã cấp quyền \"Lock pages in memory\" cho tài khoản này.\n"
+        L"Hãy ĐĂNG XUẤT rồi đăng nhập lại Windows (hoặc khởi động lại), sau đó mở lại phần mềm bằng quyền Administrator.",
+        L"Granted \"Lock pages in memory\" to this account.\n"
+        L"Please SIGN OUT and sign back in (or reboot), then relaunch as Administrator.");
     return true;
 }
 
@@ -109,9 +114,50 @@ PhysicalMemoryBuffer::~PhysicalMemoryBuffer() {
 
 bool PhysicalMemoryBuffer::Allocate(uint64_t requestedMB, bool tryPhysical, std::wstring& outLog) {
     Free();
-    if (requestedMB == 0) return false;
-    const uint64_t pageSize = 4096;
-    ULONG_PTR totalPages = static_cast<ULONG_PTR>((requestedMB * 1024ULL * 1024ULL) / pageSize);
+    const uint64_t mbBytes = 1024ULL * 1024ULL;
+    const uint64_t pageSize = 4096ULL;
+    if (requestedMB == 0) {
+        outLog = Tr(L"LỖI: dung lượng yêu cầu bằng 0 MB.", L"ERROR: requested size is 0 MB.");
+        return false;
+    }
+    if (requestedMB > (std::numeric_limits<size_t>::max)() / mbBytes) {
+        outLog = Tr(L"LỖI: dung lượng yêu cầu vượt quá giới hạn con trỏ/bộ nhớ tiến trình.",
+                    L"ERROR: requested size exceeds process address space.");
+        return false;
+    }
+
+    std::wstring capNote;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        uint64_t maxSafeMB = (ms.ullTotalPhys / mbBytes) * 95 / 100;
+        if (maxSafeMB < 64) maxSafeMB = ms.ullTotalPhys / mbBytes;
+        if (requestedMB > ms.ullTotalPhys / mbBytes) {
+            std::wstringstream ss;
+            ss << Tr(L"LỖI: dung lượng yêu cầu (", L"ERROR: requested size (") << requestedMB
+               << Tr(L" MB) vượt quá tổng RAM vật lý (", L" MB) exceeds total physical RAM (")
+               << (ms.ullTotalPhys / mbBytes) << L" MB).";
+            outLog = ss.str();
+            return false;
+        }
+        if (requestedMB > maxSafeMB && maxSafeMB >= 64) {
+            std::wstringstream ns;
+            ns << Tr(L"Lưu ý: giảm dung lượng từ ", L"Note: capped requested size from ")
+               << requestedMB << L" MB "
+               << Tr(L"xuống ", L"to ") << maxSafeMB
+               << Tr(L" MB (95% RAM vật lý). ", L" MB (95% physical RAM). ");
+            capNote = ns.str();
+            requestedMB = maxSafeMB;
+        }
+    }
+
+    uint64_t totalPages64 = (requestedMB * mbBytes) / pageSize;
+    if (totalPages64 > (std::numeric_limits<ULONG_PTR>::max)()) {
+        outLog = Tr(L"LỖI: số trang nhớ vượt quá giới hạn ULONG_PTR.",
+                    L"ERROR: page count exceeds ULONG_PTR limit.");
+        return false;
+    }
+    ULONG_PTR totalPages = static_cast<ULONG_PTR>(totalPages64);
 
     if (tryPhysical) {
         if (EnablePrivilege(SE_LOCK_MEMORY_NAME)) {
@@ -151,9 +197,10 @@ bool PhysicalMemoryBuffer::Allocate(uint64_t requestedMB, bool tryPhysical, std:
                         isPhysical_ = true;
                         isLocked_ = true;
                         std::wstringstream ss;
-                        ss << L"Đã khóa " << (bytes / (1024ULL * 1024ULL))
-                           << L" MB RAM vật lý (chế độ ĐỊA CHỈ VẬT LÝ).";
-                        outLog = ss.str();
+                        ss << Tr(L"Đã khóa ", L"Locked ") << (bytes / (1024ULL * 1024ULL))
+                           << Tr(L" MB RAM vật lý (chế độ ĐỊA CHỈ VẬT LÝ).",
+                                 L" MB physical RAM (PHYSICAL ADDRESS mode).");
+                        outLog = capNote + ss.str();
                         return true;
                     }
                     VirtualFree(va, 0, MEM_RELEASE);
@@ -176,15 +223,19 @@ bool PhysicalMemoryBuffer::Allocate(uint64_t requestedMB, bool tryPhysical, std:
             isPhysical_ = false;
             isLocked_ = VirtualLock(basePtr_, byteSize_) != FALSE;
             std::wstringstream ss;
-            ss << L"Đã cấp phát " << targetMB << L" MB (chế độ thường"
-               << (isLocked_ ? L", đã khóa trang" : L", KHÔNG khóa được trang") << L").";
-            outLog = ss.str();
+            ss << Tr(L"Đã cấp phát ", L"Allocated ") << targetMB
+               << Tr(L" MB (chế độ thường", L" MB (standard mode")
+               << (isLocked_ ? Tr(L", đã khóa trang", L", pages locked")
+                             : Tr(L", KHÔNG khóa được trang", L", pages NOT locked"))
+               << L").";
+            outLog = capNote + ss.str();
             return true;
         }
         targetMB = (targetMB * 3) / 4;
     }
 
-    outLog = L"LỖI: không cấp phát được bộ nhớ để kiểm tra.";
+    outLog = Tr(L"LỖI: không cấp phát được bộ nhớ để kiểm tra.",
+                L"ERROR: failed to allocate memory for testing.");
     return false;
 }
 

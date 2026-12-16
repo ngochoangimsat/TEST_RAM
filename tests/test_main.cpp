@@ -8,6 +8,7 @@
 #include <sstream>
 #include <cstring>
 #include <cstdlib>
+#include <limits>
 
 #include "../src/types.h"
 #include "../src/mem_kernels.h"
@@ -156,6 +157,41 @@ static void TestSmbiosParser() {
     CHECK(info.eccStatus == EccStatus::EnabledSingleBit, "ECC should be inferred from 72 > 64");
 }
 
+static void TestSmbiosMalformed() {
+    std::cout << "Running TestSmbiosMalformed...\n";
+    SystemInfo info;
+
+    // 1. Truncated header
+    uint8_t tiny[2] = {17, 30};
+    CHECK(!ParseSmbiosBuffer(tiny, sizeof(tiny), info), "Truncated SMBIOS header must not succeed");
+
+    // 2. Declared length exceeds buffer
+    uint8_t badLen[8] = {17, 40, 1, 0, 0, 0, 0, 0};
+    CHECK(!ParseSmbiosBuffer(badLen, sizeof(badLen), info), "Out-of-bounds SMBIOS struct len must not succeed");
+
+    // 3. Unterminated string-set (no \0\0 before end) - must not crash or read out-of-bounds
+    std::vector<uint8_t> unterminated(34, 0);
+    unterminated[0] = 17; unterminated[1] = 34; unterminated[2] = 1;
+    *reinterpret_cast<uint16_t*>(&unterminated[12]) = 8192;
+    unterminated[16] = 1; // points to string 1
+    unterminated.push_back('A');
+    unterminated.push_back('B');
+    unterminated.push_back('C'); // missing '\0' and '\0\0'
+    ParseSmbiosBuffer(unterminated.data(), unterminated.size(), info);
+    if (!info.dimms.empty()) {
+        CHECK(info.dimms[0].locator == L"DIMM", "Unterminated SMBIOS string must fall back to default locator safely");
+    }
+}
+
+static void TestAllocationOverflow() {
+    std::cout << "Running TestAllocationOverflow...\n";
+    PhysicalMemoryBuffer buf;
+    std::wstring log;
+    CHECK(!buf.Allocate(0, false, log), "0 MB allocation must fail");
+    CHECK(!buf.Allocate((std::numeric_limits<uint64_t>::max)(), false, log), "UINT64_MAX MB allocation must fail without overflow");
+    CHECK(!buf.Allocate(1024ULL * 1024ULL * 1024ULL, false, log), "1 PB allocation must fail instead of stepping down");
+}
+
 static std::string ReadFileUtf8(const std::wstring& path) {
     std::ifstream in(path, std::ios::binary);
     std::ostringstream ss;
@@ -173,7 +209,7 @@ static void TestHtmlReport() {
     TestReport r;
     GetLocalTime(&r.startTime);
     r.status = TestRunStatus::ErrorsFound;
-    r.sysInfo.cpuName = L"Test CPU";
+    r.sysInfo.cpuName = L"Test CPU <script>alert(\"xss\")</script> & Co";
     r.sysInfo.mainboard = L"Test Board";
     r.sysInfo.totalRamGB = 32.0;
     r.sysInfo.hasAvx2 = true;
@@ -232,6 +268,8 @@ static void TestHtmlReport() {
     CHECK(html.find("AVX2") != std::string::npos, "Report should include SIMD mode");
     CHECK(html.find("2026-12-16T04:00:00.000Z") != std::string::npos, "Report should include WHEA event");
     CHECK(html.find("Bit 21") != std::string::npos, "Report should include per-bit summary");
+    CHECK(html.find("<script>") == std::string::npos, "Report must HTML-escape <script>");
+    CHECK(html.find("&lt;script&gt;") != std::string::npos, "Report must contain escaped &lt;script&gt;");
 
     DeleteFileW(p1.c_str());
     DeleteFileW(p2.c_str());
@@ -287,11 +325,54 @@ static void TestEngineStatuses() {
     }
 }
 
+static void TestRetestBoundsSafety() {
+    std::cout << "Running TestRetestBoundsSafety...\n";
+    PhysicalMemoryBuffer buf;
+    std::wstring log;
+    if (!buf.Allocate(64, false, log)) {
+        CHECK(false, "64MB VirtualAlloc should succeed for retest bounds test");
+        return;
+    }
+    uint64_t base = reinterpret_cast<uint64_t>(buf.BasePtr());
+    std::atomic<bool> stop{false};
+    // Pass unaligned, null, and out-of-bounds VAs: must be ignored safely without crash
+    std::vector<uint64_t> badPages = {
+        0ULL,
+        0x1000ULL,
+        base + 123ULL,               // unaligned
+        base + buf.ByteSize(),       // past end
+        base + buf.ByteSize() - 2048 // partial page past end
+    };
+    uint64_t errs = RetestErrorPages(buf, badPages, 2, false, stop, nullptr);
+    CHECK(errs == 0, "Invalid/out-of-bounds pageVAs must be skipped safely");
+
+    // Valid page inside buffer
+    uint64_t validErrs = RetestErrorPages(buf, {base}, 1, false, stop, nullptr);
+    CHECK(validErrs == 0, "Valid page inside buffer should retest cleanly");
+}
+
+static void TestWheaConclusion() {
+    std::cout << "Running TestWheaConclusion...\n";
+    TestReport rep;
+    rep.totalErrors = 0;
+    WheaEccEvent ev;
+    ev.index = 1;
+    ev.eventId = 18;
+    ev.uncorrectable = true;
+    rep.wheaEvents.push_back(ev);
+    AnalyzeFaultsAndBuildConclusion(rep);
+    CHECK(rep.conclusionText.find(L"WHEA") != std::wstring::npos, "WHEA conclusion should mention WHEA");
+}
+
 int main() {
     TestMemKernels();
     TestSmbiosParser();
+    TestSmbiosMalformed();
+    TestAllocationOverflow();
     TestHtmlReport();
     TestEngineStatuses();
+    TestRetestBoundsSafety();
+    TestWheaConclusion();
 
     if (g_failures == 0) {
         std::cout << "ALL TESTS PASSED!\n";

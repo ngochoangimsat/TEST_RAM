@@ -62,7 +62,7 @@ std::wstring MappingConfidenceText(const TestReport& r) {
         return L"Thấp (chế độ VirtualAlloc, không có địa chỉ vật lý)";
     }
     if (r.sysInfo.dimms.size() <= 1) {
-        return L"Cao (1 thanh RAM, có địa chỉ vật lý AWE)";
+        return L"Khả năng cao (1 thanh RAM, địa chỉ vật lý AWE; vẫn phụ thuộc mapping controller)";
     }
     if (r.sysInfo.isInterleaved) {
         return L"Thấp (nhiều thanh chạy xen kẽ kênh / thiếu SMBIOS Type 20 đầy đủ)";
@@ -192,7 +192,7 @@ std::wstring SaveHtmlReport(const TestReport& r, const std::wstring& outDir) {
                 html << L"<tr><td>" << HtmlEscape(dimmLbl) << L"</td>"
                      << L"<td>" << HtmlEscape(cf.label) << L"</td>"
                      << L"<td class=bad>" << cf.errorCount << L"</td>"
-                     << L"<td>" << (cf.certain ? L"Cao" : L"Nghi ngờ") << L"</td></tr>";
+                     << L"<td>" << (cf.certain ? L"Khả năng cao (suy luận)" : L"Nghi ngờ") << L"</td></tr>";
             }
             html << L"</table>";
         }
@@ -300,7 +300,7 @@ std::wstring MappingConfidenceText(const TestReport& r) {
         return L"Thấp (chế độ VirtualAlloc, không có địa chỉ vật lý)";
     }
     if (r.sysInfo.dimms.size() <= 1) {
-        return L"Cao (1 thanh RAM, có địa chỉ vật lý AWE)";
+        return L"Khả năng cao (1 thanh RAM, địa chỉ vật lý AWE; vẫn phụ thuộc mapping controller)";
     }
     if (r.sysInfo.isInterleaved) {
         return L"Thấp (nhiều thanh chạy xen kẽ kênh / thiếu SMBIOS Type 20 đầy đủ)";

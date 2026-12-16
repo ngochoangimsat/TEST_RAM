@@ -548,7 +548,7 @@ TestReport RunMemoryTests(
         }
     }
 
-    if (onLog) onLog(L"Đang cấp phát và khóa bộ nhớ...");
+    if (onLog) onLog(Tr(L"Đang cấp phát và khóa bộ nhớ...", L"Allocating and locking memory..."));
     std::wstring allocLog;
     if (!retainedBuffer.Allocate(config.testMB, sysInfo.isAdmin, allocLog)) {
         if (onLog) onLog(allocLog);
@@ -562,14 +562,30 @@ TestReport RunMemoryTests(
     report.usedPhysicalMode = retainedBuffer.IsPhysicalMode();
 
     if (config.selftest && onLog) {
-        onLog(L"*** CHẾ ĐỘ TỰ KIỂM TRA: sẽ chèn lỗi giả lập vào bit 21 (chip C3) và bit 45 (chip C6) ***");
+        onLog(Tr(L"*** CHẾ ĐỘ TỰ KIỂM TRA: sẽ chèn lỗi giả lập vào bit 21 (chip C3) và bit 45 (chip C6) ***",
+                 L"*** SELFTEST MODE: will inject simulated errors at bit 21 (chip C3) and bit 45 (chip C6) ***"));
     }
 
-    // Prevent sleep while testing
-    SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED);
-    if (config.turboMode || config.stressMode) {
-        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    }
+    // RAII guard for execution state & process priority
+    struct ProcessRuntimeGuard {
+        DWORD prevPriority = 0;
+        bool elevated = false;
+        explicit ProcessRuntimeGuard(bool elevate) {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED);
+            prevPriority = GetPriorityClass(GetCurrentProcess());
+            if (elevate) {
+                elevated = (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) != FALSE);
+            }
+        }
+        ~ProcessRuntimeGuard() {
+            if (elevated && prevPriority != 0) {
+                SetPriorityClass(GetCurrentProcess(), prevPriority);
+            }
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        ProcessRuntimeGuard(const ProcessRuntimeGuard&) = delete;
+        ProcessRuntimeGuard& operator=(const ProcessRuntimeGuard&) = delete;
+    } runtimeGuard(config.turboMode || config.stressMode);
 
     ErrorRecorder rec{sysInfo, retainedBuffer, config, report, onError};
 
@@ -620,15 +636,27 @@ TestReport RunMemoryTests(
                 onProgress(ps);
             }
 
+            struct ThreadJoinGuard {
+                std::vector<std::thread>& threads;
+                std::atomic<bool>& stop;
+                bool completed = false;
+                ~ThreadJoinGuard() {
+                    if (!completed) stop.store(true, std::memory_order_relaxed);
+                    for (auto& th : threads) {
+                        if (th.joinable()) th.join();
+                    }
+                }
+            };
             std::vector<std::thread> workers;
             workers.reserve(threads);
+            ThreadJoinGuard joinGuard{workers, stopFlag};
             size_t sliceQwords = totalQwords / threads;
             for (int w = 0; w < threads; ++w) {
                 size_t startQ = w * sliceQwords;
                 size_t countQ = (w == threads - 1) ? (totalQwords - startQ) : sliceQwords;
                 workers.emplace_back([&, w, startQ, countQ]() {
                     if (config.turboMode || config.stressMode) {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                     }
                     RunSingleTestSlice(tid, pass, basePtr + startQ, countQ,
                                        sysInfo.hasAvx2, config.turboMode || config.stressMode,
@@ -636,6 +664,7 @@ TestReport RunMemoryTests(
                 });
             }
             for (auto& th : workers) th.join();
+            joinGuard.completed = true;
 
             if (config.selftest && pass == 1 && tid == 2) {
                 uint64_t simVal = 0;
@@ -659,7 +688,7 @@ TestReport RunMemoryTests(
             if (onLog) {
                 std::wstringstream ss;
                 ss << L"Test " << tid << L" (" << defs[tid].Name() << L"): "
-                   << (newErr == 0 ? L"ĐẠT" : (std::to_wstring(newErr) + L" LỖI"))
+                   << (newErr == 0 ? Tr(L"ĐẠT", L"PASS") : (std::to_wstring(newErr) + Tr(L" LỖI", L" ERRORS")))
                    << L" (" << std::fixed << std::setprecision(1) << testSec << L"s, "
                    << bw << L" GB/s)";
                 onLog(ss.str());
@@ -704,14 +733,43 @@ TestReport RunMemoryTests(
         report.status = TestRunStatus::Success;
     }
 
-    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
-    SetThreadExecutionState(ES_CONTINUOUS);
-
     // Query WHEA ECC events strictly within [startUtc, endUtc]
     report.wheaEvents = QueryWheaEccEvents(report.startUtc, report.endUtc, sysInfo.dimms);
+    if (report.totalErrors == 0 && !report.wheaEvents.empty()) {
+        bool hasUncorrectable = false;
+        for (const auto& ev : report.wheaEvents) {
+            if (ev.uncorrectable) {
+                hasUncorrectable = true;
+                break;
+            }
+        }
+        report.status = hasUncorrectable
+                            ? TestRunStatus::UncorrectableHardwareError
+                            : TestRunStatus::HardwareEventsFound;
+    }
 
     AnalyzeFaultsAndBuildConclusion(report);
     return report;
+}
+
+static std::vector<uint64_t> FilterValidPageVAs(const PhysicalMemoryBuffer& buf,
+                                                const std::vector<uint64_t>& pageVAs) {
+    std::vector<uint64_t> valid;
+    const uint8_t* base = buf.BasePtr();
+    uint64_t byteSize = buf.ByteSize();
+    if (!base || byteSize < 4096 || pageVAs.empty()) return valid;
+
+    uint64_t startAddr = reinterpret_cast<uint64_t>(base);
+    uint64_t endAddr = startAddr + byteSize;
+    if (endAddr < startAddr) return valid;
+
+    valid.reserve(pageVAs.size());
+    for (uint64_t va : pageVAs) {
+        if ((va & 0xFFFULL) != 0) continue; // Must be 4KB aligned
+        if (va < startAddr || va > endAddr - 4096ULL) continue;
+        valid.push_back(va);
+    }
+    return valid;
 }
 
 uint64_t RetestErrorPages(
@@ -722,14 +780,14 @@ uint64_t RetestErrorPages(
     std::atomic<bool>& stopFlag,
     LogCallback onLog)
 {
-    (void)buf;
-    if (pageVAs.empty()) return 0;
+    std::vector<uint64_t> validPages = FilterValidPageVAs(buf, pageVAs);
+    if (validPages.empty()) return 0;
     uint64_t totalErr = 0;
     const uint64_t pats[2] = {0x5555555555555555ULL, 0xAAAAAAAAAAAAAAAAULL};
 
     for (int l = 1; l <= loops && !stopFlag.load(std::memory_order_relaxed); ++l) {
         uint64_t loopErr = 0;
-        for (uint64_t va : pageVAs) {
+        for (uint64_t va : validPages) {
             uint64_t* p = reinterpret_cast<uint64_t*>(va);
             for (uint64_t pat : pats) {
                 StreamFill64(p, 512, pat, useAvx2);
@@ -741,7 +799,7 @@ uint64_t RetestErrorPages(
         totalErr += loopErr;
         if (onLog) {
             std::wstringstream ss;
-            ss << L"Vòng " << l << L"/" << loops << L": " << loopErr << L" lỗi";
+            ss << Tr(L"Vòng ", L"Loop ") << l << L"/" << loops << L": " << loopErr << Tr(L" lỗi", L" errors");
             onLog(ss.str());
         }
     }
@@ -755,8 +813,8 @@ void RunThermalProbe(
     std::atomic<bool>& stopFlag,
     ThermalCallback onTick)
 {
-    (void)buf;
-    if (pageVAs.empty()) return;
+    std::vector<uint64_t> validPages = FilterValidPageVAs(buf, pageVAs);
+    if (validPages.empty()) return;
     LARGE_INTEGER freq{}, tLast{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tLast);
@@ -767,7 +825,7 @@ void RunThermalProbe(
     const uint64_t pat = 0xA5A5A5A55A5A5A5AULL;
 
     while (!stopFlag.load(std::memory_order_relaxed)) {
-        for (uint64_t va : pageVAs) {
+        for (uint64_t va : validPages) {
             if (stopFlag.load(std::memory_order_relaxed)) break;
             uint64_t* p = reinterpret_cast<uint64_t*>(va);
             StreamFill64(p, 512, pat, useAvx2);
@@ -802,17 +860,21 @@ void AnalyzeFaultsAndBuildConclusion(TestReport& report) {
 
     if (report.totalErrors == 0 && report.wheaEvents.empty()) {
         if (report.stoppedByUser) {
-            report.conclusionText = L"KẾT QUẢ: chưa phát hiện lỗi (bài test bị dừng giữa chừng).";
+            report.conclusionText = Tr(L"KẾT QUẢ: chưa phát hiện lỗi (bài test bị dừng giữa chừng).",
+                                       L"RESULT: no errors detected (test stopped by user).");
         } else {
-            report.conclusionText = L"KẾT QUẢ: KHÔNG PHÁT HIỆN LỖI RAM trên vùng đã kiểm tra.";
+            report.conclusionText = Tr(L"KẾT QUẢ: KHÔNG PHÁT HIỆN LỖI RAM trên vùng đã kiểm tra.",
+                                       L"RESULT: NO RAM ERRORS DETECTED in the tested region.");
         }
         return;
     }
 
     if (report.totalErrors == 0 && !report.wheaEvents.empty()) {
         std::wstringstream ss;
-        ss << L"KẾT QUẢ: phần mềm không đọc thấy lỗi, NHƯNG phần cứng ECC đã phát hiện "
-           << report.wheaEvents.size() << L" lỗi trong nhật ký WHEA.";
+        ss << Tr(L"KẾT QUẢ: phần mềm không đọc thấy lỗi, NHƯNG phần cứng ECC đã phát hiện ",
+                 L"RESULT: software read no errors, BUT hardware ECC logged ")
+           << report.wheaEvents.size()
+           << Tr(L" lỗi trong nhật ký WHEA.", L" events in the WHEA log.");
         report.conclusionText = ss.str();
         return;
     }
@@ -874,36 +936,46 @@ void AnalyzeFaultsAndBuildConclusion(TestReport& report) {
                                ? report.totalUniqueErrorPages
                                : report.errorPageVA.size();
     std::wstringstream ss;
-    ss << L"KẾT QUẢ: PHÁT HIỆN " << report.totalErrors << L" LỖI ("
-       << uniquePages << L" trang nhớ khác nhau).\r\n";
-    ss << L"VỊ TRÍ CHIP NGHI LỖI (xếp theo số lỗi):\r\n";
+    ss << Tr(L"KẾT QUẢ: PHÁT HIỆN ", L"RESULT: DETECTED ") << report.totalErrors
+       << Tr(L" LỖI (", L" ERRORS (")
+       << uniquePages << Tr(L" trang nhớ khác nhau).\r\n", L" distinct memory pages).\r\n");
+    ss << Tr(L"VỊ TRÍ CHIP NGHI LỖI (xếp theo số lỗi):\r\n",
+             L"SUSPECTED FAULTY CHIPS (sorted by error count):\r\n");
     for (const auto& cf : report.chipFaults) {
         ss << L"  - ";
-        if (cf.dimmIndex >= 0) ss << L"Thanh " << (cf.dimmIndex + 1) << L" ";
-        else if (report.sysInfo.dimms.size() > 1) ss << L"Thanh ? ";
-        ss << cf.label << L" : " << cf.errorCount << L" lỗi, bit ["
+        if (cf.dimmIndex >= 0) ss << Tr(L"Thanh ", L"DIMM ") << (cf.dimmIndex + 1) << L" ";
+        else if (report.sysInfo.dimms.size() > 1) ss << Tr(L"Thanh ? ", L"DIMM ? ");
+        ss << cf.label << L" : " << cf.errorCount << Tr(L" lỗi, bit [", L" errors, bits [")
            << FormatBitsList(cf.bitMask) << L"] ("
-           << (cf.certain ? L"CHẮC CHẮN" : L"NGHI NGỜ") << L")\r\n";
+           << (cf.certain ? Tr(L"KHẢ NĂNG CAO (suy luận)", L"HIGH LIKELIHOOD (inferred)")
+                          : Tr(L"NGHI NGỜ", L"SUSPECTED"))
+           << L")\r\n";
     }
 
     int setBits = 0;
     for (int b = 0; b < 64; ++b) if (report.combinedDiffMask & (1ULL << b)) setBits++;
     if (setBits == 1) {
-        ss << L"Nhận định: lỗi chỉ ở 1 bit — thường là 1 chân DQ / mối hàn / 1 ô nhớ của đúng 1 chip. Khả năng thay chip là sửa được.\r\n";
+        ss << Tr(L"Nhận định: lỗi chỉ ở 1 bit — thường là 1 chân DQ / mối hàn / 1 ô nhớ của đúng 1 chip. Khả năng thay chip là sửa được.\r\n",
+                 L"Assessment: single-bit fault — typically a single DQ pin, solder joint, or cell in one chip.\r\n");
     } else if (report.chipFaults.size() == 1) {
-        ss << L"Nhận định: lỗi gói gọn trong 1 lane dữ liệu — tập trung ở 1 chip nhớ.\r\n";
+        ss << Tr(L"Nhận định: lỗi gói gọn trong 1 lane dữ liệu — tập trung ở 1 chip nhớ.\r\n",
+                 L"Assessment: errors confined to 1 data lane — localized to a single memory chip.\r\n");
     } else if (report.chipFaults.size() >= 5) {
-        ss << L"Nhận định: lỗi rải ở hầu hết các chip — nghiêng về tiếp xúc khe cắm/chân vàng bẩn, ép xung/XMP, điện áp, hoặc bộ điều khiển nhớ (CPU/mainboard).\r\n";
+        ss << Tr(L"Nhận định: lỗi rải ở hầu hết các chip — nghiêng về tiếp xúc khe cắm/chân vàng bẩn, ép xung/XMP, điện áp, hoặc bộ điều khiển nhớ (CPU/mainboard).\r\n",
+                 L"Assessment: errors spread across most chips — likely dirty slot contacts, unstable XMP/overclock, voltage, or memory controller.\r\n");
     } else {
-        ss << L"Nhận định: lỗi ở " << report.chipFaults.size()
-           << L" lane dữ liệu — có thể nhiều chip hỏng hoặc lỗi đường địa chỉ/lệnh chung.\r\n";
+        ss << Tr(L"Nhận định: lỗi ở ", L"Assessment: errors across ") << report.chipFaults.size()
+           << Tr(L" lane dữ liệu — có thể nhiều chip hỏng hoặc lỗi đường địa chỉ/lệnh chung.\r\n",
+                 L" data lanes — multiple chips or shared address/command bus issue.\r\n");
     }
 
     if (report.sysInfo.dimms.size() > 1 && report.sysInfo.isInterleaved) {
-        ss << L"Lưu ý: máy đang cắm " << report.sysInfo.dimms.size()
-           << L" thanh chạy xen kẽ kênh nên Windows không cho biết lỗi thuộc thanh nào. Hãy tháo để test TỪNG THANH một để biết chính xác thanh lỗi.";
+        ss << Tr(L"Lưu ý: máy đang cắm ", L"Note: ") << report.sysInfo.dimms.size()
+           << Tr(L" thanh chạy xen kẽ kênh nên Windows không cho biết lỗi thuộc thanh nào. Hãy tháo để test TỪNG THANH một để biết chính xác thanh lỗi.",
+                 L" DIMMs are running interleaved, so Windows cannot isolate which module failed. Test ONE DIMM at a time to identify the faulty stick.");
     } else if (!report.usedPhysicalMode) {
-        ss << L"Lưu ý: đang ở chế độ thường (chưa có địa chỉ vật lý). Chạy bằng quyền Administrator + bật Lock Pages để có địa chỉ vật lý.";
+        ss << Tr(L"Lưu ý: đang ở chế độ thường (chưa có địa chỉ vật lý). Chạy bằng quyền Administrator + bật Lock Pages để có địa chỉ vật lý.",
+                 L"Note: running in standard VirtualAlloc mode (no physical addresses). Run as Administrator with Lock Pages for physical addressing.");
     }
     report.conclusionText = ss.str();
 }

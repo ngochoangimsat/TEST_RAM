@@ -15,18 +15,18 @@ namespace ramtest {
 
 namespace {
 
-std::wstring ToWide(const char* s) {
-    if (!s || !*s) return L"";
-    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+std::wstring ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
     if (len <= 0) {
-        len = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+        len = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
         if (len <= 0) return L"";
-        std::wstring w(len - 1, L'\0');
-        MultiByteToWideChar(CP_ACP, 0, s, -1, w.data(), len);
+        std::wstring w(len, L'\0');
+        MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), w.data(), len);
         return w;
     }
-    std::wstring w(len - 1, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), len);
+    std::wstring w(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), len);
     return w;
 }
 
@@ -51,15 +51,42 @@ std::wstring ReadRegString(HKEY root, const wchar_t* subkey, const wchar_t* valN
     return L"";
 }
 
-const char* GetSmbiosString(const uint8_t* structPtr, size_t structLen, const uint8_t* endPtr, uint8_t idx) {
-    if (idx == 0) return "";
-    const char* p = reinterpret_cast<const char*>(structPtr + structLen);
+inline uint16_t ReadLe16(const uint8_t* p, size_t len, size_t off, uint16_t defVal = 0) {
+    if (off + 2 > len) return defVal;
+    uint16_t v = 0;
+    std::memcpy(&v, p + off, 2);
+    return v;
+}
+
+inline uint32_t ReadLe32(const uint8_t* p, size_t len, size_t off, uint32_t defVal = 0) {
+    if (off + 4 > len) return defVal;
+    uint32_t v = 0;
+    std::memcpy(&v, p + off, 4);
+    return v;
+}
+
+inline uint64_t ReadLe64(const uint8_t* p, size_t len, size_t off, uint64_t defVal = 0) {
+    if (off + 8 > len) return defVal;
+    uint64_t v = 0;
+    std::memcpy(&v, p + off, 8);
+    return v;
+}
+
+std::string GetSmbiosString(const uint8_t* structPtr, size_t structLen, const uint8_t* endPtr, uint8_t idx) {
+    if (idx == 0 || structPtr + structLen >= endPtr) return "";
+    const uint8_t* p = structPtr + structLen;
     uint8_t cur = 1;
-    while (reinterpret_cast<const uint8_t*>(p) < endPtr && *p) {
-        if (cur == idx) return p;
-        size_t sl = strlen(p);
-        p += sl + 1;
-        cur++;
+    while (p < endPtr && *p != 0) {
+        const uint8_t* sStart = p;
+        while (p < endPtr && *p != 0) {
+            ++p;
+        }
+        if (p >= endPtr) return ""; // Unterminated string
+        if (cur == idx) {
+            return std::string(reinterpret_cast<const char*>(sStart), static_cast<size_t>(p - sStart));
+        }
+        ++p; // Skip '\0'
+        ++cur;
     }
     return "";
 }
@@ -109,7 +136,7 @@ void ParseSmbiosFromRaw(const uint8_t* p, const uint8_t* end, SystemInfo& info) 
     while (p + 4 <= end) {
         uint8_t type = p[0];
         uint8_t len = p[1];
-        uint16_t handle = *reinterpret_cast<const uint16_t*>(p + 2);
+        uint16_t handle = ReadLe16(p, 4, 2);
         if (len < 4 || p + len > end) break;
 
         if (type == 127) break; // End of table
@@ -120,17 +147,16 @@ void ParseSmbiosFromRaw(const uint8_t* p, const uint8_t* end, SystemInfo& info) 
         } else if (type == 3 && len >= 6) { // Chassis
             chassisType = p[5] & 0x7F;
         } else if (type == 17 && len >= 27) { // Memory Device
-            uint16_t totalWidth = *reinterpret_cast<const uint16_t*>(p + 8);
-            uint16_t dataWidth = *reinterpret_cast<const uint16_t*>(p + 10);
-            uint16_t sizeField = *reinterpret_cast<const uint16_t*>(p + 12);
+            uint16_t totalWidth = ReadLe16(p, len, 8, 64);
+            uint16_t dataWidth = ReadLe16(p, len, 10, 64);
+            uint16_t sizeField = ReadLe16(p, len, 12, 0);
             uint8_t formFactor = p[14];
             uint8_t memTypeCode = p[18];
-            uint16_t speed = (len >= 23) ? *reinterpret_cast<const uint16_t*>(p + 21) : 0;
-            uint16_t extSize = (len >= 32) ? *reinterpret_cast<const uint16_t*>(p + 28) : 0;
+            uint16_t speed = ReadLe16(p, len, 21, 0);
 
             uint64_t sizeMB = 0;
             if (sizeField == 0x7FFF && len >= 32) {
-                sizeMB = *reinterpret_cast<const uint32_t*>(p + 28) & 0x7FFFFFFFUL;
+                sizeMB = ReadLe32(p, len, 28) & 0x7FFFFFFFUL;
             } else if (sizeField != 0 && sizeField != 0xFFFF) {
                 if (sizeField & 0x8000) {
                     sizeMB = (sizeField & 0x7FFF) / 1024;
@@ -138,7 +164,6 @@ void ParseSmbiosFromRaw(const uint8_t* p, const uint8_t* end, SystemInfo& info) 
                     sizeMB = sizeField;
                 }
             }
-            (void)extSize;
 
             if (sizeMB > 0) {
                 DimmInfo d;
@@ -159,12 +184,12 @@ void ParseSmbiosFromRaw(const uint8_t* p, const uint8_t* end, SystemInfo& info) 
                                (formFactor == 0x09 && d.isLpddr);
 
                 d.maxSpeedMTs = speed;
-                uint16_t cfgSpeed = (len >= 34) ? *reinterpret_cast<const uint16_t*>(p + 32) : 0;
+                uint16_t cfgSpeed = ReadLe16(p, len, 32, 0);
                 d.speedMTs = (cfgSpeed != 0 && cfgSpeed != 0xFFFF) ? cfgSpeed : speed;
                 if (len >= 84) {
-                    uint32_t extSpeed = *reinterpret_cast<const uint32_t*>(p + 80);
+                    uint32_t extSpeed = ReadLe32(p, len, 80, 0);
                     if (extSpeed > 0) d.maxSpeedMTs = extSpeed;
-                    uint32_t extCfg = (len >= 88) ? *reinterpret_cast<const uint32_t*>(p + 84) : 0;
+                    uint32_t extCfg = ReadLe32(p, len, 84, 0);
                     if (extCfg > 0) d.speedMTs = extCfg;
                 }
 
@@ -178,24 +203,25 @@ void ParseSmbiosFromRaw(const uint8_t* p, const uint8_t* end, SystemInfo& info) 
                 dimmsWithHandle.push_back({handle, d});
             }
         } else if (type == 20 && len >= 19) { // Memory Device Mapped Address
-            uint32_t startKB = *reinterpret_cast<const uint32_t*>(p + 4);
-            uint32_t endKB = *reinterpret_cast<const uint32_t*>(p + 8);
-            uint16_t devHandle = *reinterpret_cast<const uint16_t*>(p + 12);
+            uint32_t startKB = ReadLe32(p, len, 4);
+            uint32_t endKB = ReadLe32(p, len, 8);
+            uint16_t devHandle = ReadLe16(p, len, 12);
             uint8_t partWidth = p[15];
             uint64_t sAddr = static_cast<uint64_t>(startKB) * 1024ULL;
             uint64_t eAddr = (static_cast<uint64_t>(endKB) + 1ULL) * 1024ULL;
             if (startKB == 0xFFFFFFFF && len >= 35) {
-                sAddr = *reinterpret_cast<const uint64_t*>(p + 19);
-                eAddr = *reinterpret_cast<const uint64_t*>(p + 27) + 1ULL;
+                sAddr = ReadLe64(p, len, 19);
+                eAddr = ReadLe64(p, len, 27) + 1ULL;
             }
             type20s.push_back({devHandle, sAddr, eAddr, partWidth});
         }
 
-        // Advance past string-set
+        // Advance past string-set safely
         const uint8_t* next = p + len;
         while (next + 1 < end && (next[0] != 0 || next[1] != 0)) {
             next++;
         }
+        if (next + 1 >= end) break;
         p = next + 2;
     }
 
@@ -448,6 +474,47 @@ static bool ParseIsoUtcToFileTime(const std::wstring& iso, FILETIME& outFt) {
     return SystemTimeToFileTime(&st, &outFt) != FALSE;
 }
 
+static bool ExtractNamedOrTagHex(const std::wstring& xml, const wchar_t* name, uint64_t& outVal) {
+    // Prefer <Data Name='MciAddr'>...</Data> or <Data Name="MciAddr">...</Data>
+    std::wstring attr1 = std::wstring(L"Name='") + name + L"'";
+    std::wstring attr2 = std::wstring(L"Name=\"") + name + L"\"";
+    size_t p = xml.find(attr1);
+    if (p == std::wstring::npos) p = xml.find(attr2);
+    if (p == std::wstring::npos) {
+        std::wstring tag = std::wstring(L"<") + name;
+        p = xml.find(tag);
+        if (p == std::wstring::npos) return false;
+    }
+    p = xml.find(L'>', p);
+    if (p == std::wstring::npos) return false;
+    size_t q = xml.find(L'<', p + 1);
+    if (q == std::wstring::npos) return false;
+    std::wstring v = Trim(xml.substr(p + 1, q - p - 1));
+    if (v.empty()) return false;
+    wchar_t* endPtr = nullptr;
+    outVal = wcstoull(v.c_str(), &endPtr, 0);
+    return endPtr != v.c_str();
+}
+
+static bool ReadEvtU64Variant(const EVT_VARIANT& v, uint64_t& outVal) {
+    switch (v.Type) {
+        case EvtVarTypeUInt16:   outVal = v.UInt16Val; return true;
+        case EvtVarTypeUInt32:   outVal = v.UInt32Val; return true;
+        case EvtVarTypeUInt64:   outVal = v.UInt64Val; return true;
+        case EvtVarTypeHexInt32: outVal = v.UInt32Val; return true;
+        case EvtVarTypeHexInt64: outVal = v.UInt64Val; return true;
+        case EvtVarTypeString:
+            if (v.StringVal && *v.StringVal) {
+                wchar_t* endPtr = nullptr;
+                outVal = wcstoull(v.StringVal, &endPtr, 0);
+                return endPtr != v.StringVal;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 std::vector<WheaEccEvent> QueryWheaEccEvents(const FILETIME& startUtc, const FILETIME& endUtc,
                                              const std::vector<DimmInfo>& dimms) {
     std::vector<WheaEccEvent> events;
@@ -461,83 +528,101 @@ std::vector<WheaEccEvent> QueryWheaEccEvents(const FILETIME& startUtc, const FIL
                                    EvtQueryChannelPath | EvtQueryReverseDirection);
     if (!hResults) return events;
 
+    LPCWSTR valuePaths[] = {
+        L"Event/System/EventID",
+        L"Event/System/TimeCreated/@SystemTime",
+        L"Event/EventData/Data[@Name='MciStat']",
+        L"Event/EventData/Data[@Name='MciAddr']"
+    };
+    EVT_HANDLE hCtx = EvtCreateRenderContext(4, valuePaths, EvtRenderContextValues);
+
     EVT_HANDLE hEvents[32]{};
     DWORD returned = 0;
     int idx = 1;
     while (EvtNext(hResults, 32, hEvents, 2000, 0, &returned) && returned > 0) {
         for (DWORD i = 0; i < returned; ++i) {
-            DWORD bufUsed = 0, propCount = 0;
-            EvtRender(nullptr, hEvents[i], EvtRenderEventXml, 0, nullptr, &bufUsed, &propCount);
-            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && bufUsed > 0) {
-                std::vector<wchar_t> xmlBuf(bufUsed / sizeof(wchar_t) + 1, 0);
-                if (EvtRender(nullptr, hEvents[i], EvtRenderEventXml, bufUsed, xmlBuf.data(), &bufUsed, &propCount)) {
-                    std::wstring xml(xmlBuf.data());
-                    std::wstring tsStr;
-                    size_t tp = xml.find(L"SystemTime='");
-                    if (tp != std::wstring::npos) {
-                        tp += 12;
-                        size_t tq = xml.find(L'\'', tp);
-                        if (tq != std::wstring::npos) tsStr = xml.substr(tp, tq - tp);
-                    } else {
-                        tp = xml.find(L"SystemTime=\"");
-                        if (tp != std::wstring::npos) {
-                            tp += 12;
-                            size_t tq = xml.find(L'"', tp);
-                            if (tq != std::wstring::npos) tsStr = xml.substr(tp, tq - tp);
-                        }
-                    }
-                    FILETIME evFt{};
-                    if (!tsStr.empty() && ParseIsoUtcToFileTime(tsStr, evFt)) {
-                        if (CompareFileTime(&evFt, &startUtc) < 0 || CompareFileTime(&evFt, &endUtc) > 0) {
-                            EvtClose(hEvents[i]);
-                            continue;
-                        }
-                    }
+            EVT_HANDLE hEv = hEvents[i];
+            uint32_t eventId = 0;
+            FILETIME evFt{};
+            bool hasFt = false;
+            std::wstring tsStr;
+            uint64_t mciStat = 0, mciAddr = 0;
+            bool hasStat = false, hasAddr = false;
 
-                    if (xml.find(L"MciStat") != std::wstring::npos || xml.find(L"MciAddr") != std::wstring::npos) {
-                        WheaEccEvent ev;
-                        ev.index = idx++;
-                        ev.timestamp = tsStr;
-                        if (xml.find(L"<EventID>18</EventID>") != std::wstring::npos ||
-                            xml.find(L"WHEA_UNCORRECTABLE") != std::wstring::npos) {
-                            ev.uncorrectable = true;
+            if (hCtx) {
+                DWORD valBufSize = 0, valPropCount = 0;
+                EvtRender(hCtx, hEv, EvtRenderEventValues, 0, nullptr, &valBufSize, &valPropCount);
+                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && valBufSize > 0) {
+                    std::vector<uint8_t> valBuf(valBufSize, 0);
+                    if (EvtRender(hCtx, hEv, EvtRenderEventValues, valBufSize, valBuf.data(), &valBufSize, &valPropCount)) {
+                        auto* vals = reinterpret_cast<PEVT_VARIANT>(valBuf.data());
+                        uint64_t tmpId = 0;
+                        if (valPropCount >= 1 && ReadEvtU64Variant(vals[0], tmpId)) {
+                            eventId = static_cast<uint32_t>(tmpId);
                         }
-                        auto extractHex = [&](const wchar_t* tag, uint64_t& outVal) -> bool {
-                            size_t p = xml.find(tag);
-                            if (p == std::wstring::npos) return false;
-                            p = xml.find(L'>', p);
-                            if (p == std::wstring::npos) return false;
-                            size_t q = xml.find(L'<', p + 1);
-                            if (q == std::wstring::npos) return false;
-                            std::wstring v = Trim(xml.substr(p + 1, q - p - 1));
-                            if (v.empty()) return false;
-                            outVal = wcstoull(v.c_str(), nullptr, 0);
-                            return true;
-                        };
-                        uint64_t evIdVal = 0;
-                        if (extractHex(L"<EventID", evIdVal)) {
-                            ev.eventId = static_cast<uint32_t>(evIdVal);
+                        if (valPropCount >= 2 && vals[1].Type == EvtVarTypeFileTime) {
+                            ULARGE_INTEGER uli{};
+                            uli.QuadPart = vals[1].FileTimeVal;
+                            evFt.dwLowDateTime = uli.LowPart;
+                            evFt.dwHighDateTime = uli.HighPart;
+                            hasFt = true;
+                            tsStr = FileTimeToIsoUtc(evFt);
                         }
-                        ev.hasAddr = extractHex(L"MciAddr", ev.mciAddr);
-                        extractHex(L"MciStat", ev.mciStat);
-                        if (ev.hasAddr && !dimms.empty()) {
-                            for (size_t di = 0; di < dimms.size(); ++di) {
-                                if (dimms[di].hasAddressMap &&
-                                    ev.mciAddr >= dimms[di].mapStartAddr &&
-                                    ev.mciAddr < dimms[di].mapEndAddr) {
-                                    ev.dimmIndex = static_cast<int>(di);
-                                    break;
-                                }
-                            }
-                        }
-                        events.push_back(ev);
+                        if (valPropCount >= 3) hasStat = ReadEvtU64Variant(vals[2], mciStat);
+                        if (valPropCount >= 4) hasAddr = ReadEvtU64Variant(vals[3], mciAddr);
                     }
                 }
             }
-            EvtClose(hEvents[i]);
+
+            if (hasFt && (CompareFileTime(&evFt, &startUtc) < 0 || CompareFileTime(&evFt, &endUtc) > 0)) {
+                EvtClose(hEv);
+                continue;
+            }
+
+            // Fallback to EventXml only if MciStat/MciAddr were in UserData rather than EventData
+            bool uncorrectable = (eventId == 18);
+            if (!hasStat && !hasAddr) {
+                DWORD bufUsed = 0, propCount = 0;
+                EvtRender(nullptr, hEv, EvtRenderEventXml, 0, nullptr, &bufUsed, &propCount);
+                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && bufUsed > 0) {
+                    std::vector<wchar_t> xmlBuf(bufUsed / sizeof(wchar_t) + 1, 0);
+                    if (EvtRender(nullptr, hEv, EvtRenderEventXml, bufUsed, xmlBuf.data(), &bufUsed, &propCount)) {
+                        std::wstring xml(xmlBuf.data());
+                        hasStat = ExtractNamedOrTagHex(xml, L"MciStat", mciStat);
+                        hasAddr = ExtractNamedOrTagHex(xml, L"MciAddr", mciAddr);
+                        if (xml.find(L"WHEA_UNCORRECTABLE") != std::wstring::npos) {
+                            uncorrectable = true;
+                        }
+                    }
+                }
+            }
+
+            if (hasStat || hasAddr) {
+                WheaEccEvent ev;
+                ev.index = idx++;
+                ev.eventId = eventId;
+                ev.timestamp = tsStr;
+                ev.uncorrectable = uncorrectable;
+                ev.hasAddr = hasAddr;
+                ev.mciAddr = mciAddr;
+                ev.mciStat = mciStat;
+                if (ev.hasAddr && !dimms.empty()) {
+                    for (size_t di = 0; di < dimms.size(); ++di) {
+                        if (dimms[di].hasAddressMap &&
+                            ev.mciAddr >= dimms[di].mapStartAddr &&
+                            ev.mciAddr < dimms[di].mapEndAddr) {
+                            ev.dimmIndex = static_cast<int>(di);
+                            break;
+                        }
+                    }
+                }
+                events.push_back(ev);
+            }
+            EvtClose(hEv);
         }
         if (events.size() >= 100) break;
     }
+    if (hCtx) EvtClose(hCtx);
     EvtClose(hResults);
     return events;
 }
