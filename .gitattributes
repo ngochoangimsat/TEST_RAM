@@ -1,0 +1,15 @@
+* text=auto
+
+*.cpp text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+CMakeLists.txt text eol=lf
+
+*.bat text eol=crlf
+*.rc text eol=crlf
+*.manifest text eol=crlf
+
+*.ico binary
+*.png binary
+*.exe binary

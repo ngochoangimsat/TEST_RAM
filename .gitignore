@@ -1,0 +1,28 @@
+# Build & output directories
+build/
+dist/
+reports/
+out/
+
+# Compiled binaries & debug symbols
+*.exe
+*.dll
+*.lib
+*.obj
+*.res
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.tlog
+
+# Generated runtime files & reports
+BaoCao_RAM_*.html
+ramtest.ini
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
+CMakeUserPresets.json
